@@ -12,6 +12,34 @@ function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(ha, hb);
 }
 
+/** Segredo configurado e nao vazio; caso contrario, `undefined`. */
+function configuredSecret(): string | undefined {
+  const secret = process.env["CRON_SECRET"];
+  return typeof secret === "string" && secret.trim() !== "" ? secret : undefined;
+}
+
+/** `Authorization: Bearer <segredo>` valido, comparado em tempo constante. */
+function isAuthorized(req: VercelRequest, secret: string): boolean {
+  const authHeader = req.headers["authorization"];
+  return typeof authHeader === "string" && safeEqual(authHeader, `Bearer ${secret}`);
+}
+
+/**
+ * Retencao LGPD (auditorias concluidas com +90 dias) e reset mensal de scans
+ * (executa todo dia, mas so faz efeito no dia 1 UTC). Devolve quantas
+ * auditorias foram excluidas.
+ */
+async function runMaintenance(): Promise<number> {
+  const deleted = await deleteOldAudits(90);
+  console.log(`[Cron] Retencao LGPD: ${deleted} auditorias excluidas`);
+
+  if (new Date().getUTCDate() === 1) {
+    await resetMonthlyScans();
+    console.log("[Cron] Reset mensal de scans executado");
+  }
+  return deleted;
+}
+
 /**
  * Vercel Cron endpoint — substitui node-cron (que nao funciona em serverless).
  * Agendado em vercel.json (`crons`): diario, 03:00 UTC.
@@ -27,38 +55,20 @@ export default async function handler(
   req: VercelRequest,
   res: VercelResponse,
 ) {
-  const cronSecret = process.env["CRON_SECRET"];
-
   // Segredo ausente ou vazio: erro de configuracao, nenhuma operacao no banco.
-  if (typeof cronSecret !== "string" || cronSecret.trim() === "") {
+  const cronSecret = configuredSecret();
+  if (cronSecret === undefined) {
     console.error("[Cron] CRON_SECRET nao configurado; execucao recusada");
     return res.status(503).json({ error: "Cron not configured" });
   }
 
   // Vercel envia `Authorization: Bearer <CRON_SECRET>` nas invocacoes do cron.
-  const authHeader =
-    typeof req.headers["authorization"] === "string"
-      ? req.headers["authorization"]
-      : undefined;
-
-  if (authHeader === undefined || !safeEqual(authHeader, `Bearer ${cronSecret}`)) {
+  if (!isAuthorized(req, cronSecret)) {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
   try {
-    // Retencao LGPD: exclui auditorias concluidas com +90 dias
-    const deleted = await deleteOldAudits(90);
-    console.log(
-      `[Cron] Retencao LGPD: ${deleted} auditorias excluidas`,
-    );
-
-    // Reset mensal de scans (executa todo dia, mas so faz efeito no dia 1 UTC)
-    const today = new Date().getUTCDate();
-    if (today === 1) {
-      await resetMonthlyScans();
-      console.log("[Cron] Reset mensal de scans executado");
-    }
-
+    const deleted = await runMaintenance();
     return res.status(200).json({
       ok: true,
       deleted,
