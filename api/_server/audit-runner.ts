@@ -75,91 +75,143 @@ class AuditTimeoutError extends Error {
 /** `pending` = estado final nao confirmado. */
 export type AuditOutcome = "completed" | "failed" | "pending";
 
-export async function runAudit(
-  params: { auditId: number; userId: number; url: string },
-  deps: AuditRunnerDeps = defaultDeps,
-  deadlineMs: number = SCAN_DEADLINE_MS,
-): Promise<AuditOutcome> {
-  const { auditId, url } = params;
+interface Deadline {
+  /** Lanca AuditTimeoutError se o prazo venceu (pelo timer ou pelo relogio). */
+  ensureTime: () => void;
+  /** Rejeita com AuditTimeoutError quando o timer dispara. */
+  timeout: Promise<never>;
+  cancel: () => void;
+}
+
+/**
+ * Prazo da operacao. Depois dele, nenhuma escrita comeca. O relogio cobre o
+ * caso em que codigo sincrono atrasou o disparo do timer.
+ */
+function createDeadline(deadlineMs: number): Deadline {
   const deadlineAt = Date.now() + deadlineMs;
-  // Depois do prazo, nenhuma escrita comeca. O relogio cobre o caso em que
-  // codigo sincrono atrasou o disparo do timer.
   let expired = false;
-  const ensureTime = () => {
-    if (expired || Date.now() >= deadlineAt) {
-      expired = true;
-      throw new AuditTimeoutError();
-    }
-  };
-
-  let completedApplied = false;
-  const work = (async () => {
-    const result = await deps.scanUrl(url);
-    for (const violation of result.violations) {
-      ensureTime();
-      await deps.createViolation(auditId, {
-        type: violation.type as ViolationType,
-        severity: violation.severity,
-        title: violation.title,
-        description: violation.description,
-        recommendation: violation.recommendation,
-        elementSelector: violation.elementSelector ?? null,
-        lineNumber: null,
-      });
-    }
-    ensureTime();
-    completedApplied = await deps.updateAuditIfPending(auditId, {
-      status: "completed",
-      complianceScore: result.complianceScore,
-      totalViolations: result.violations.length,
-      criticalViolations: result.summary.critical,
-      warningViolations: result.summary.warning,
-      infoViolations: result.summary.info,
-    });
-  })();
-  // Se o prazo vencer primeiro, a rejeicao tardia de `work` nao fica solta.
-  work.catch(() => {});
-
   let timer: ReturnType<typeof setTimeout> | undefined;
+
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       expired = true;
       reject(new AuditTimeoutError());
     }, deadlineMs);
   });
+  // Sem `await` (caso a operacao termine antes), a rejeicao nao fica solta.
+  timeout.catch(() => {});
+
+  return {
+    ensureTime: () => {
+      if (expired || Date.now() >= deadlineAt) {
+        expired = true;
+        throw new AuditTimeoutError();
+      }
+    },
+    timeout,
+    cancel: () => clearTimeout(timer),
+  };
+}
+
+/**
+ * Busca, grava os achados e aplica `completed`. Devolve se a transicao para
+ * `completed` foi aplicada por esta execucao.
+ */
+async function scanAndPersist(
+  auditId: number,
+  url: string,
+  deps: AuditRunnerDeps,
+  ensureTime: () => void,
+): Promise<boolean> {
+  const result = await deps.scanUrl(url);
+  for (const violation of result.violations) {
+    ensureTime();
+    await deps.createViolation(auditId, {
+      type: violation.type as ViolationType,
+      severity: violation.severity,
+      title: violation.title,
+      description: violation.description,
+      recommendation: violation.recommendation,
+      elementSelector: violation.elementSelector ?? null,
+      lineNumber: null,
+    });
+  }
+  ensureTime();
+  return deps.updateAuditIfPending(auditId, {
+    status: "completed",
+    complianceScore: result.complianceScore,
+    totalViolations: result.violations.length,
+    criticalViolations: result.summary.critical,
+    warningViolations: result.summary.warning,
+    infoViolations: result.summary.info,
+  });
+}
+
+/** Tenta gravar `failed`. Devolve se a transicao foi aplicada. */
+async function recordFailure(
+  auditId: number,
+  error: unknown,
+  deps: AuditRunnerDeps,
+): Promise<boolean> {
+  try {
+    return await deps.updateAuditIfPending(auditId, {
+      status: "failed",
+      errorMessage: error instanceof Error ? error.message : "Erro desconhecido",
+    });
+  } catch (persistError) {
+    // Sem banco nao ha como gravar `failed` agora; a leitura seguinte
+    // aplica failStalePendingAudits.
+    console.error(`[audit ${auditId}] falha ao registrar erro:`, persistError);
+    return false;
+  }
+}
+
+/**
+ * Remove achados parciais de auditoria `failed` (melhor esforco). Uma
+ * insercao ja em voo pode chegar depois desta limpeza; por isso a leitura so
+ * expoe achados de `completed`.
+ */
+async function discardPartialFindings(auditId: number, deps: AuditRunnerDeps): Promise<void> {
+  try {
+    await deps.deleteAuditViolations(auditId);
+  } catch (error) {
+    console.error(`[audit ${auditId}] falha ao limpar achados parciais:`, error);
+  }
+}
+
+export async function runAudit(
+  params: { auditId: number; userId: number; url: string },
+  deps: AuditRunnerDeps = defaultDeps,
+  deadlineMs: number = SCAN_DEADLINE_MS,
+): Promise<AuditOutcome> {
+  const { auditId, url } = params;
+  const deadline = createDeadline(deadlineMs);
+
+  // A flag e atualizada pela propria tarefa, mesmo que ela termine depois do
+  // prazo (ex.: `completed` aplicado enquanto `failed` ainda era gravado).
+  let completedApplied = false;
+  const work = scanAndPersist(auditId, url, deps, deadline.ensureTime).then(
+    (applied) => {
+      completedApplied = applied;
+    },
+  );
+  // Se o prazo vencer primeiro, a rejeicao tardia de `work` nao fica solta.
+  work.catch(() => {});
 
   let failedApplied = false;
   try {
-    await Promise.race([work, timeout]);
+    await Promise.race([work, deadline.timeout]);
   } catch (error) {
-    try {
-      failedApplied = await deps.updateAuditIfPending(auditId, {
-        status: "failed",
-        errorMessage:
-          error instanceof Error ? error.message : "Erro desconhecido",
-      });
-    } catch (persistError) {
-      // Sem banco nao ha como gravar `failed` agora; a leitura seguinte
-      // aplica failStalePendingAudits.
-      console.error(`[audit ${auditId}] falha ao registrar erro:`, persistError);
-    }
+    failedApplied = await recordFailure(auditId, error, deps);
   } finally {
-    clearTimeout(timer);
+    deadline.cancel();
   }
 
   const outcome = await confirmOutcome(auditId, deps, completedApplied, failedApplied);
 
   // A cota nao e contada aqui: ela deriva das proprias auditorias
   // (quota.ts), entao nao ha passo de contagem que possa falhar.
-  if (outcome === "failed") {
-    // Remove achados parciais. Uma insercao ja em voo pode chegar depois
-    // desta limpeza; por isso a leitura so expoe achados de `completed`.
-    try {
-      await deps.deleteAuditViolations(auditId);
-    } catch (error) {
-      console.error(`[audit ${auditId}] falha ao limpar achados parciais:`, error);
-    }
-  }
+  if (outcome === "failed") await discardPartialFindings(auditId, deps);
   return outcome;
 }
 

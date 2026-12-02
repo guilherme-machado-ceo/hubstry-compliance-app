@@ -166,7 +166,8 @@ type LookupCallback = (
   family?: number,
 ) => void;
 
-type LookupOptions = { all?: boolean; family?: number | string } | number;
+type LookupOptionsObject = { all?: boolean; family?: number | string };
+type LookupOptions = LookupOptionsObject | number;
 
 function wantedFamily(family: number | string | undefined): 0 | 4 | 6 {
   if (family === 4 || family === "IPv4") return 4;
@@ -178,6 +179,44 @@ function notFound(hostname: string): NodeJS.ErrnoException {
   const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`) as NodeJS.ErrnoException;
   err.code = "ENOTFOUND";
   return err;
+}
+
+/** Normaliza as assinaturas `lookup(host, cb)`, `lookup(host, family, cb)` e `lookup(host, opts, cb)`. */
+function normalizeLookupArgs(
+  optionsOrCallback: LookupOptions | LookupCallback,
+  maybeCallback?: LookupCallback,
+): { options: LookupOptionsObject; callback: LookupCallback | undefined } {
+  if (typeof optionsOrCallback === "function") {
+    return { options: {}, callback: optionsOrCallback };
+  }
+  if (typeof optionsOrCallback === "number") {
+    return { options: { family: optionsOrCallback }, callback: maybeCallback };
+  }
+  return { options: optionsOrCallback, callback: maybeCallback };
+}
+
+/**
+ * Entrega ao `callback` os enderecos resolvidos, depois de validar TODOS
+ * (antes de filtrar por familia).
+ */
+function deliverAddresses(
+  hostname: string,
+  addresses: ResolvedAddress[],
+  options: LookupOptionsObject,
+  callback: LookupCallback,
+): void {
+  if (addresses.length === 0) return callback(notFound(hostname));
+  if (!addresses.every((a) => isPublicIp(a.address))) {
+    return callback(blockedError() as unknown as NodeJS.ErrnoException);
+  }
+
+  const family = wantedFamily(options.family);
+  const usable = family ? addresses.filter((a) => a.family === family) : addresses;
+  if (usable.length === 0) return callback(notFound(hostname));
+
+  if (options.all) return callback(null, usable.map((a) => ({ ...a })));
+  const first = usable[0] as ResolvedAddress;
+  return callback(null, first.address, first.family);
 }
 
 /**
@@ -192,37 +231,11 @@ export function createSafeLookup(resolveAll: ResolveAll = defaultResolveAll) {
     optionsOrCallback: LookupOptions | LookupCallback,
     maybeCallback?: LookupCallback,
   ): void {
-    const callback =
-      typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback;
-    const options: { all?: boolean; family?: number | string } =
-      typeof optionsOrCallback === "function"
-        ? {}
-        : typeof optionsOrCallback === "number"
-          ? { family: optionsOrCallback }
-          : optionsOrCallback;
+    const { options, callback } = normalizeLookupArgs(optionsOrCallback, maybeCallback);
     if (!callback) return;
 
     resolveAll(hostname).then(
-      (addresses) => {
-        if (addresses.length === 0) return callback(notFound(hostname));
-
-        // Valida TODOS (antes de filtrar por familia).
-        if (!addresses.every((a) => isPublicIp(a.address))) {
-          return callback(blockedError() as unknown as NodeJS.ErrnoException);
-        }
-
-        const family = wantedFamily(options.family);
-        const usable = family
-          ? addresses.filter((a) => a.family === family)
-          : addresses;
-        if (usable.length === 0) return callback(notFound(hostname));
-
-        if (options.all) {
-          return callback(null, usable.map((a) => ({ ...a })));
-        }
-        const first = usable[0] as ResolvedAddress;
-        return callback(null, first.address, first.family);
-      },
+      (addresses) => deliverAddresses(hostname, addresses, options, callback),
       (err: NodeJS.ErrnoException) => callback(err),
     );
   };
@@ -387,6 +400,58 @@ async function readBody(
 const tooLarge = () =>
   new SafeFetchError("BODY_TOO_LARGE", "Resposta excede o tamanho maximo permitido");
 
+const badRedirect = () =>
+  new SafeFetchError("BAD_REDIRECT", "Redirecionamento invalido");
+
+function parseInitialUrl(rawUrl: string): URL {
+  try {
+    return new URL(rawUrl);
+  } catch {
+    throw new SafeFetchError("BAD_URL", "URL invalida");
+  }
+}
+
+function buildHeaders(extra: Record<string, string> | undefined): Record<string, string> {
+  return {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Accept-Encoding": "gzip, deflate, br",
+    ...extra,
+  };
+}
+
+/**
+ * Resolve o destino de um redirect (descartando o corpo do salto).
+ * Lanca se o limite de saltos foi atingido ou se `Location` e invalido.
+ */
+function nextRedirectTarget(
+  res: http.IncomingMessage,
+  current: URL,
+  hop: number,
+  maxRedirects: number,
+): URL {
+  res.destroy(); // descarta o corpo do salto
+  if (hop >= maxRedirects) {
+    throw new SafeFetchError("REDIRECT_LIMIT", "Redirecionamentos em excesso");
+  }
+  const location = res.headers["location"];
+  if (!location) throw badRedirect();
+  try {
+    return new URL(location, current);
+  } catch {
+    throw badRedirect();
+  }
+}
+
+/** Lanca HTTP_ERROR (e descarta o corpo) se o status nao for 2xx. */
+function assertSuccessStatus(res: http.IncomingMessage, status: number): void {
+  if (status >= 200 && status <= 299) return;
+  res.destroy();
+  throw new SafeFetchError(
+    "HTTP_ERROR",
+    `HTTP ${status}: ${res.statusMessage ?? ""}`.trim(),
+  );
+}
+
 /**
  * Busca `rawUrl` e devolve o corpo como texto UTF-8.
  * Lanca `SafeFetchError` para violacoes de politica.
@@ -399,12 +464,7 @@ export async function safeFetchText(
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
-  let current: URL;
-  try {
-    current = new URL(rawUrl);
-  } catch {
-    throw new SafeFetchError("BAD_URL", "URL invalida");
-  }
+  let current = parseInitialUrl(rawUrl);
 
   const controller = new AbortController();
   const timer = setTimeout(
@@ -415,52 +475,25 @@ export async function safeFetchText(
     timeoutMs,
   );
 
-  const headers = {
-    "User-Agent":
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-    "Accept-Encoding": "gzip, deflate, br",
-    ...options.headers,
+  const requestOpts = {
+    headers: buildHeaders(options.headers),
+    resolveAll: options.resolveAll,
+    httpRequest: options.httpRequest,
+    httpsRequest: options.httpsRequest,
   };
 
   try {
     for (let hop = 0; ; hop++) {
       assertPublicTarget(current);
-      const res = await requestOnce(current, controller.signal, {
-        headers,
-        resolveAll: options.resolveAll,
-        httpRequest: options.httpRequest,
-        httpsRequest: options.httpsRequest,
-      });
-
+      const res = await requestOnce(current, controller.signal, requestOpts);
       const status = res.statusCode ?? 0;
+
       if (REDIRECT_STATUSES.has(status)) {
-        res.destroy(); // descarta o corpo do salto
-        if (hop >= maxRedirects) {
-          throw new SafeFetchError(
-            "REDIRECT_LIMIT",
-            "Redirecionamentos em excesso",
-          );
-        }
-        const location = res.headers["location"];
-        if (!location) {
-          throw new SafeFetchError("BAD_REDIRECT", "Redirecionamento invalido");
-        }
-        try {
-          current = new URL(location, current);
-        } catch {
-          throw new SafeFetchError("BAD_REDIRECT", "Redirecionamento invalido");
-        }
+        current = nextRedirectTarget(res, current, hop, maxRedirects);
         continue;
       }
 
-      if (status < 200 || status > 299) {
-        res.destroy();
-        throw new SafeFetchError(
-          "HTTP_ERROR",
-          `HTTP ${status}: ${res.statusMessage ?? ""}`.trim(),
-        );
-      }
-
+      assertSuccessStatus(res, status);
       return await readBody(res, maxBytes, controller.signal);
     }
   } finally {
