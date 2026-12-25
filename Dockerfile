@@ -13,6 +13,9 @@ RUN npm run build
 # Instala o servidor leve 'serve' caso o projeto gere pasta estática (Vite/React)
 RUN npm install -g serve
 
+# Roda sem root
+USER node
+
 ENV PORT=8080
 EXPOSE 8080
 
